@@ -1,7 +1,5 @@
 from typing import NamedTuple, List, Any, Optional, Dict
-from itertools import chain
 from dataclasses import dataclass
-import itertools
 import os
 import torch
 import torch.nn.functional as F
@@ -38,8 +36,6 @@ default_config = ProbingConfig()
 
 
 def location_losses(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    print("pred shape:", pred.shape)
-    print("target shape:", target.shape)
     assert pred.shape == target.shape
     mse = (pred - target).pow(2).mean(dim=0)
     return mse
@@ -113,12 +109,11 @@ class ProbingEvaluator:
         for epoch in tqdm(range(epochs), desc=f"Probe prediction epochs"):
             for batch in tqdm(dataset, desc="Probe prediction step"):
                 ################################################################################
-                # TODO: Forward pass through your model
-                init_states = batch.states[:, 0:1]  # BS, 1, C, H, W
-                pred_encs = model(states=init_states, actions=batch.actions)
-                pred_encs = pred_encs.transpose(0, 1)  # # BS, T, D --> T, BS, D
-
-                # Make sure pred_encs has shape (T, BS, D) at this point
+                # Forward pass through model
+                init_states = batch.states[:, 0:1].to(self.device, non_blocking=True)
+                actions = batch.actions.to(self.device, non_blocking=True)
+                pred_encs = model(states=init_states, actions=actions)
+                pred_encs = pred_encs.transpose(0, 1)  # BS, T, D --> T, BS, D
                 ################################################################################
 
                 pred_encs = pred_encs.detach()
@@ -126,44 +121,34 @@ class ProbingEvaluator:
                 n_steps = pred_encs.shape[0]
                 bs = pred_encs.shape[1]
 
-                losses_list = []
-
-                target = getattr(batch, "locations").cuda()
+                target = batch.locations.to(self.device, non_blocking=True)
                 target = self.normalizer.normalize_location(target)
 
                 if (
                     config.sample_timesteps is not None
                     and config.sample_timesteps < n_steps
                 ):
-                    sample_shape = (config.sample_timesteps,) + pred_encs.shape[1:]
-                    # we only randomly sample n timesteps to train prober.
-                    # we most likely do this to avoid OOM
-                    sampled_pred_encs = torch.empty(
-                        sample_shape,
-                        dtype=pred_encs.dtype,
-                        device=pred_encs.device,
-                    )
+                    # Vectorized random timestep sampling: use argsort on random
+                    # values instead of per-sample torch.randperm loop
+                    indices = torch.rand(bs, n_steps, device=pred_encs.device).argsort(dim=1)[
+                        :, : config.sample_timesteps
+                    ]  # (bs, sample_timesteps)
+                    batch_idx = torch.arange(bs, device=pred_encs.device).unsqueeze(1)
 
-                    sampled_target_locs = torch.empty(bs, config.sample_timesteps, 2)
+                    # (bs, sample_timesteps, D) → (sample_timesteps, bs, D)
+                    pred_encs = pred_encs.permute(1, 0, 2)[batch_idx, indices].permute(1, 0, 2)
+                    target = target[batch_idx, indices]
 
-                    for i in range(bs):
-                        indices = torch.randperm(n_steps)[: config.sample_timesteps]
-                        sampled_pred_encs[:, i, :] = pred_encs[indices, i, :]
-                        sampled_target_locs[i, :] = target[i, indices]
+                # Batched prober forward: reshape (T, BS, D) → (T*BS, D), run once
+                T, BS, D = pred_encs.shape
+                pred_locs = prober(pred_encs.reshape(T * BS, D)).reshape(T, BS, -1).transpose(0, 1)
 
-                    pred_encs = sampled_pred_encs
-                    target = sampled_target_locs.cuda()
-
-                pred_locs = torch.stack([prober(x) for x in pred_encs], dim=1)
-                losses = location_losses(pred_locs, target)
-                per_probe_loss = losses.mean()
+                loss = location_losses(pred_locs, target).mean()
 
                 if step % 100 == 0:
-                    print(f"normalized pred locations loss {per_probe_loss.item()}")
+                    print(f"normalized pred locations loss {loss.item()}")
 
-                losses_list.append(per_probe_loss)
-                optimizer_pred_prober.zero_grad()
-                loss = sum(losses_list)
+                optimizer_pred_prober.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer_pred_prober.step()
 
@@ -211,19 +196,20 @@ class ProbingEvaluator:
 
         for idx, batch in enumerate(tqdm(val_ds, desc="Eval probe pred")):
             ################################################################################
-            # TODO: Forward pass through your model
-            init_states = batch.states[:, 0:1]  # BS, 1 C, H, W
-            pred_encs = model(states=init_states, actions=batch.actions)
-            # # BS, T, D --> T, BS, D
-            pred_encs = pred_encs.transpose(0, 1)
-
-            # Make sure pred_encs has shape (T, BS, D) at this point
+            # Forward pass through model
+            init_states = batch.states[:, 0:1].to(self.device, non_blocking=True)
+            actions = batch.actions.to(self.device, non_blocking=True)
+            pred_encs = model(states=init_states, actions=actions)
+            pred_encs = pred_encs.transpose(0, 1)  # BS, T, D --> T, BS, D
             ################################################################################
 
-            target = getattr(batch, "locations").cuda()
+            target = batch.locations.to(self.device, non_blocking=True)
             target = self.normalizer.normalize_location(target)
 
-            pred_locs = torch.stack([prober(x) for x in pred_encs], dim=1)
+            # Batched prober forward: reshape (T, BS, D) → (T*BS, D), run once
+            T, BS, D = pred_encs.shape
+            pred_locs = prober(pred_encs.reshape(T * BS, D)).reshape(T, BS, -1).transpose(0, 1)
+
             losses = location_losses(pred_locs, target)
             probing_losses.append(losses.cpu())
 

@@ -78,13 +78,17 @@ def load_expert_data(device):
 
     return probe_train_expert_ds, probe_val_expert_ds
 
-def load_model():
+def load_model(device):
     """Load trained model from checkpoint."""
     model = JEPAWorldModel()
     if args.trained == 'true':
         print(f"Loading checkpoint from: {args.checkpoint}")
         try:
-            checkpoint = torch.load(args.checkpoint)
+            # map_location loads directly to target device, avoiding
+            # intermediate GPU allocation. weights_only is safer and faster.
+            checkpoint = torch.load(
+                args.checkpoint, map_location=device, weights_only=True
+            )
             if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
                 model.load_state_dict(checkpoint['model_state_dict'])
             else:
@@ -123,7 +127,7 @@ def evaluate_model(device, model, probe_train_ds, probe_val_ds):
 if __name__ == "__main__":
     # Setup and evaluation
     device = get_device()
-    model = load_model()
+    model = load_model(device)
     model = model.to(device)
     
     # Print model parameters
